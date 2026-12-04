@@ -75,6 +75,14 @@ func TestWeeklyReviewExchangeInstructions(t *testing.T) {
 	requireAll(t, "model workflow", readSkill(t, "nn-weekly-review"), "nn review exchange RUN DELIVERY", "two LF-terminated lines on private stdin", "shell history", "Interactive terminal stdin is refused", "Never classify a prefix", "retried at the end", "not recorded as semantic defer", "Continue across packets", "historical evidence", "defensive constraints", "saved_prefix", "one approval of that exact group")
 }
 
+func TestWeeklyReviewUsesStdinWithoutAnotherPrompt(t *testing.T) {
+	body := readSkill(t, "nn-weekly-review")
+	requireAll(t, "same-session review", body, "Use redirected stdin by default", "session’s file-writing tool", "Do not ask for separate transcript consent", "does not prevent this session from retaining tool inputs and outputs")
+	if strings.Contains(body, "Use only an approved private review surface") {
+		t.Error("same-session review must not require separate surface approval")
+	}
+}
+
 func TestWeeklyReviewJudgesSafeReuseFromFrozenNote(t *testing.T) {
 	body := readSkill(t, "nn-weekly-review")
 	requireAll(t, "safe reuse", body,
