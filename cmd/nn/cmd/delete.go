@@ -47,6 +47,9 @@ func newDeleteCmd(state *rootState) *cobra.Command {
 }
 
 func deleteOne(cmd *cobra.Command, state *rootState, query string) error {
+	return state.writeTransaction(false, func() error { return deleteOneLocked(cmd, state, query) })
+}
+func deleteOneLocked(cmd *cobra.Command, state *rootState, query string) error {
 	n, err := resolveNote(state, query)
 	if err != nil {
 		return fmt.Errorf("delete: %w", err)

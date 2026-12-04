@@ -213,7 +213,22 @@ func newTodoDoneCmd(state *rootState) *cobra.Command {
 		Short: "Mark matching open checkboxes as done (multiple patterns flip in one write)",
 		Args:  cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return flipCheckboxes(cmd, state, args[0], args[1:], "- [ ]", "- [x]", "open", resolution)
+			// Preserve optimistic conflict reporting for simultaneous completions. This
+			// is only the caller's precondition; re-read and validate under the lock.
+			observed, err := resolveNote(state, args[0])
+			if err != nil {
+				return err
+			}
+			return state.writeTransaction(false, func() error {
+				current, e := state.backend.Read(observed.ID)
+				if e != nil {
+					return e
+				}
+				if !current.Modified.Equal(observed.Modified) {
+					return fmt.Errorf("todo done: note changed before completion")
+				}
+				return flipCheckboxes(cmd, state, observed.ID, args[1:], "- [ ]", "- [x]", "open", resolution)
+			})
 		},
 	}
 	cmd.Flags().StringVar(&resolution, "resolution", "", "Append commentary explaining why the item(s) were completed")

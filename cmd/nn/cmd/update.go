@@ -15,30 +15,30 @@ var updateNowFn = func() time.Time { return time.Now().In(time.Local) }
 
 func newUpdateCmd(state *rootState) *cobra.Command {
 	var (
-		title          string
-		tags           string
-		tagsAdd        []string
-		tagsRemove     []string
-		aliases        string
-		aliasesAdd     []string
-		aliasesRemove  []string
-		content        string
-		appendS        string
-		typ            string
-		status         string
-		appliesWhen    string
+		title            string
+		tags             string
+		tagsAdd          []string
+		tagsRemove       []string
+		aliases          string
+		aliasesAdd       []string
+		aliasesRemove    []string
+		content          string
+		appendS          string
+		typ              string
+		status           string
+		appliesWhen      string
 		expiresWhen      string
 		expiresStr       string
 		clearExpires     bool
 		clearExpiresWhen bool
-		sinceStr       string
-		fromStdin      bool
-		replaceSection string
-		noEdit         bool
-		check          bool
-		linkTos        []string
-		linkTypes      []string
-		annotations    []string
+		sinceStr         string
+		fromStdin        bool
+		replaceSection   string
+		noEdit           bool
+		check            bool
+		linkTos          []string
+		linkTypes        []string
+		annotations      []string
 	)
 
 	cmd := &cobra.Command{
@@ -76,9 +76,22 @@ func newUpdateCmd(state *rootState) *cobra.Command {
 				return fmt.Errorf("--since is required: read 'modified:' from nn show output and pass it to prevent overwriting concurrent changes")
 			}
 
-			n, err := resolveNote(state, args[0])
-			if err != nil {
-				return fmt.Errorf("update: %w", err)
+			// Collect external input before the authoritative locked read. An editor snapshot
+			// must still match when publishing, including daily updates without --since.
+			var editedBody, editedRevision string
+			if willOpenEditor && content == "" && appendS == "" && replaceSection == "" && !fromStdin {
+				snapshot, e := resolveNote(state, args[0])
+				if e != nil {
+					return e
+				}
+				editedRevision, e = reviewHash(snapshot)
+				if e != nil {
+					return e
+				}
+				editedBody, e = openEditorFn(strings.TrimSpace(snapshot.Body))
+				if e != nil {
+					return fmt.Errorf("update: editor: %w", e)
+				}
 			}
 
 			var sinceTime *time.Time
@@ -101,131 +114,139 @@ func newUpdateCmd(state *rootState) *cobra.Command {
 				content = stripLinksSection(string(data))
 			}
 
-			if title != "" {
-				n.Title = title
-			}
-			if tags != "" {
-				var parsed []string
-				for _, t := range strings.Split(tags, ",") {
-					if t = strings.TrimSpace(t); t != "" {
-						parsed = append(parsed, t)
+			return state.writeTransaction(false, func() error {
+				n, err := resolveNote(state, args[0])
+				if err != nil {
+					return fmt.Errorf("update: %w", err)
+				}
+				if editedRevision != "" {
+					rev, e := reviewHash(n)
+					if e != nil || rev != editedRevision {
+						return fmt.Errorf("update: note changed while editing")
 					}
 				}
-				n.Tags = parsed
-			}
-			if len(tagsAdd) > 0 || len(tagsRemove) > 0 {
-				existing := make(map[string]struct{}, len(n.Tags))
-				for _, t := range n.Tags {
-					existing[t] = struct{}{}
+				if title != "" {
+					n.Title = title
 				}
-				for _, t := range tagsAdd {
-					existing[t] = struct{}{}
+				if tags != "" {
+					var parsed []string
+					for _, t := range strings.Split(tags, ",") {
+						if t = strings.TrimSpace(t); t != "" {
+							parsed = append(parsed, t)
+						}
+					}
+					n.Tags = parsed
 				}
-				for _, t := range tagsRemove {
-					delete(existing, t)
+				if len(tagsAdd) > 0 || len(tagsRemove) > 0 {
+					existing := make(map[string]struct{}, len(n.Tags))
+					for _, t := range n.Tags {
+						existing[t] = struct{}{}
+					}
+					for _, t := range tagsAdd {
+						existing[t] = struct{}{}
+					}
+					for _, t := range tagsRemove {
+						delete(existing, t)
+					}
+					merged := make([]string, 0, len(existing))
+					for t := range existing {
+						merged = append(merged, t)
+					}
+					n.Tags = merged
 				}
-				merged := make([]string, 0, len(existing))
-				for t := range existing {
-					merged = append(merged, t)
+				if aliases != "" {
+					var parsed []string
+					for _, a := range strings.Split(aliases, ",") {
+						if a = strings.TrimSpace(a); a != "" {
+							parsed = append(parsed, a)
+						}
+					}
+					n.Aliases = parsed
 				}
-				n.Tags = merged
-			}
-			if aliases != "" {
-				var parsed []string
-				for _, a := range strings.Split(aliases, ",") {
-					if a = strings.TrimSpace(a); a != "" {
-						parsed = append(parsed, a)
+				if len(aliasesAdd) > 0 || len(aliasesRemove) > 0 {
+					existing := make(map[string]struct{}, len(n.Aliases))
+					for _, a := range n.Aliases {
+						existing[a] = struct{}{}
+					}
+					for _, a := range aliasesAdd {
+						existing[a] = struct{}{}
+					}
+					for _, a := range aliasesRemove {
+						delete(existing, a)
+					}
+					merged := make([]string, 0, len(existing))
+					for a := range existing {
+						merged = append(merged, a)
+					}
+					n.Aliases = merged
+				}
+				if typ != "" {
+					t := note.Type(typ)
+					if !t.IsValid() {
+						return fmt.Errorf("invalid type %q: must be one of %s", typ, strings.Join(note.ValidTypes(), ", "))
+					}
+					n.Type = t
+				}
+				if status != "" {
+					s := note.Status(status)
+					if !s.IsValid() {
+						return fmt.Errorf("invalid status %q: must be draft, reviewed, or permanent", status)
+					}
+					n.Status = s
+				}
+				if appliesWhen != "" {
+					n.AppliesWhen = appliesWhen
+				}
+				if expiresWhen != "" {
+					n.ExpiresWhen = expiresWhen
+				}
+				if expiresStr != "" {
+					t, err := time.Parse("2006-01-02", expiresStr)
+					if err != nil {
+						return fmt.Errorf("--expires: invalid date %q, want YYYY-MM-DD", expiresStr)
+					}
+					n.Expires = &t
+				}
+				if clearExpires {
+					n.Expires = nil
+				}
+				if clearExpiresWhen {
+					n.ExpiresWhen = ""
+				}
+				if editedRevision != "" {
+					n.Body = editedBody
+				} else if replaceSection != "" {
+					replaced, replErr := replaceMarkdownSection(n.Body, replaceSection, content)
+					if replErr != nil {
+						return fmt.Errorf("update: %w", replErr)
+					}
+					n.Body = replaced
+				} else if content != "" {
+					n.Body = stripLinksSection(content)
+				} else if appendS != "" {
+					if n.Body == "" {
+						n.Body = appendS
+					} else {
+						n.Body = n.Body + "\n\n" + appendS
 					}
 				}
-				n.Aliases = parsed
-			}
-			if len(aliasesAdd) > 0 || len(aliasesRemove) > 0 {
-				existing := make(map[string]struct{}, len(n.Aliases))
-				for _, a := range n.Aliases {
-					existing[a] = struct{}{}
+				for i, id := range linkTos {
+					n.Links = append(n.Links, note.Link{TargetID: id, Type: linkTypes[i], Annotation: annotations[i]})
 				}
-				for _, a := range aliasesAdd {
-					existing[a] = struct{}{}
-				}
-				for _, a := range aliasesRemove {
-					delete(existing, a)
-				}
-				merged := make([]string, 0, len(existing))
-				for a := range existing {
-					merged = append(merged, a)
-				}
-				n.Aliases = merged
-			}
-			if typ != "" {
-				t := note.Type(typ)
-				if !t.IsValid() {
-					return fmt.Errorf("invalid type %q: must be one of %s", typ, strings.Join(note.ValidTypes(), ", "))
-				}
-				n.Type = t
-			}
-			if status != "" {
-				s := note.Status(status)
-				if !s.IsValid() {
-					return fmt.Errorf("invalid status %q: must be draft, reviewed, or permanent", status)
-				}
-				n.Status = s
-			}
-			if appliesWhen != "" {
-				n.AppliesWhen = appliesWhen
-			}
-			if expiresWhen != "" {
-				n.ExpiresWhen = expiresWhen
-			}
-			if expiresStr != "" {
-				t, err := time.Parse("2006-01-02", expiresStr)
-				if err != nil {
-					return fmt.Errorf("--expires: invalid date %q, want YYYY-MM-DD", expiresStr)
-				}
-				n.Expires = &t
-			}
-			if clearExpires {
-				n.Expires = nil
-			}
-			if clearExpiresWhen {
-				n.ExpiresWhen = ""
-			}
-			if willOpenEditor && content == "" && appendS == "" && replaceSection == "" && !fromStdin {
-				edited, err := openEditorFn(strings.TrimSpace(n.Body))
-				if err != nil {
-					return fmt.Errorf("update: editor: %w", err)
-				}
-				n.Body = edited
-			} else if replaceSection != "" {
-				replaced, replErr := replaceMarkdownSection(n.Body, replaceSection, content)
-				if replErr != nil {
-					return fmt.Errorf("update: %w", replErr)
-				}
-				n.Body = replaced
-			} else if content != "" {
-				n.Body = stripLinksSection(content)
-			} else if appendS != "" {
-				if n.Body == "" {
-					n.Body = appendS
-				} else {
-					n.Body = n.Body + "\n\n" + appendS
-				}
-			}
-			for i, id := range linkTos {
-				n.Links = append(n.Links, note.Link{TargetID: id, Type: linkTypes[i], Annotation: annotations[i]})
-			}
-			n.Modified = updateNowFn()
-			warnIfLarge(cmd, n.Body)
+				n.Modified = updateNowFn()
+				warnIfLarge(cmd, n.Body)
 
-			if err := state.backend.Update(n, sinceTime); err != nil {
-				return fmt.Errorf("update: %w", err)
-			}
-			fmt.Fprintf(outWriter(cmd), "updated %s\nmodified: %s\n", n.ID, n.Modified.Format(time.RFC3339Nano))
-			if check && n.Representation != "" {
-				if err := runRepresentationCheck(cmd, state, n); err != nil {
-					return err
+				if err := state.backend.Update(n, sinceTime); err != nil {
+					return fmt.Errorf("update: %w", err)
 				}
-			}
-			return nil
+				fmt.Fprintf(outWriter(cmd), "updated %s\nmodified: %s\n", n.ID, n.Modified.Format(time.RFC3339Nano))
+				if check && n.Representation != "" {
+					if err := runRepresentationCheck(cmd, state, n); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
 		},
 	}
 	cmd.Flags().StringVar(&title, "title", "", "New note title")

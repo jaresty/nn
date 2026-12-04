@@ -108,12 +108,12 @@ var virtualGlobalProtocols = []virtualProtocol{
 			"- If the compare: line shows `ephemeral`: the finding describes a transient state that the current session's work will invalidate — write `ephemeral: skip` and stop; do not append to the subject note.\n" +
 			"- If the finding adds a claim absent from that sentence: write `not in note: <claim>`, then run `nn update <id> --append \"<claim>\" --since <modified>` using the `<id>` and `modified:` value from the `nn show` result.\n" +
 			"- If the finding is already represented: write `represented by: <quoted note title>` — no action needed.\n\n" +
-			"**Staleness check (runs after any `nn show` in the gate window, independent of compare outcome):** Expiry keys on *claim volatility*, not concreteness — the question is: could a future change make this note's asserted claim false or unsafe to rely on? Concreteness is a poor proxy: a source- and date-bounded fact is concrete yet permanently true. Classify the stored claim exactly as written in the note body, including its provenance qualifiers. Do not strengthen, reinterpret, or replace it using the title, freshness display, neighboring notes, search context, or the current conversation. Before writing any `stale:` line, quote `classified proposition: \"<verbatim sentence from the note body>\"`. Then classify that proposition into exactly one of three categories and write the matching `stale:` line:\n" +
+			"**Staleness check (classify after `nn show`, independently of compare outcome):** Classification alone does not change a date. During search, rediscovery or cleanup, do not set, extend or clear expiry, change conditional expiry, or promote a draft. The mutation instructions below apply only when the note materially informs ordinary work. Do not refresh the date of a source left to expire after extraction. Expiry keys on *claim volatility*, not concreteness — the question is: could a future change make this note's asserted claim false or unsafe to rely on? Concreteness is a poor proxy: a source- and date-bounded fact is concrete yet permanently true. Classify the stored claim exactly as written in the note body, including its provenance qualifiers. Do not strengthen, reinterpret, or replace it using the title, freshness display, neighboring notes, search context, or the current conversation. Before writing any `stale:` line, quote `classified proposition: \"<verbatim sentence from the note body>\"`. Then classify that proposition into exactly one of three categories and write the matching `stale:` line:\n" +
 			"- **Historical observation** — the claim is explicitly bounded to a past source, event, commit, version, or date (e.g. \"the March 4 RFP stated X\", \"commit abc123 implemented Y\"). If the body explicitly anchors the claim to a past source, commit, revision, event, or date, stop immediately: classify it as historical and never add expiry. It stays true because it is anchored to that source/time. Freshness may limit using that observation as evidence about the present, but it does not make the historical observation expire. Write `stale: historical — bounded to past source, retain` and take no expiry action, regardless of age.\n" +
 			"- **Current-state claim** — the claim's truth depends on mutable present or future conditions (e.g. \"production currently uses X\", \"main points to Y\", \"this workaround is required\"). A later change can invalidate it. Check `modified:`: if modified >14 days ago, write `stale: current-state — mutable, flagging` and run `nn update <id> --expires <date+14d> --since <modified>` (where `<date+14d>` is today plus 14 days, YYYY-MM-DD); if modified >28 days ago use `<date+7d>` instead. If recently modified, write `stale: current-state — recent` and take no action yet.\n" +
 			"- **Forecast or unresolved assumption** — the claim predicts or presumes without confirmation (e.g. \"the team plans to launch X\", \"this is probably the authoritative workflow\"). Prefer a condition over a date: write `stale: forecast — set expires-when` and run `nn update <id> --expires-when \"<condition under which the claim should be revalidated>\" --since <modified>` (e.g. \"stakeholders confirm authority\").\n" +
 			"Decision sequence: is the claim explicitly bounded to a past source/event/version? If yes → historical, retain. If no → does its truth depend on mutable present or future conditions? If yes → current-state (expiry) or forecast (expires_when); if no (a timeless principle or model) → write `stale: timeless — retain` and take no action.\n\n" +
-			"**If the quoted result is an existing draft note:** promote it — `nn update <id> --status reviewed` — re-discovery is the usefulness signal.\n\n" +
+			"**Curate during ordinary material use, not discovery:** Searching, opening a result, or reviewing the expiry queue is not rescue and is not a reason to promote a draft. Act when the note actually informs a decision or action. If the whole note earns retention, verify its claim and provenance, reframe it if needed, promote a useful draft to reviewed, and clear its date with `nn update <id> --clear-expires --since <modified>` (preserve any conditional expiry). Apply this deliberate retention decision after the staleness check; do not immediately restore the date it replaces. If only a principle earns retention, prefer a verified existing durable home: inspect its body first, extract only the qualified principle if absent, and verify it there. Leave the source date intact; do not promote the source or create a duplicate. Otherwise let the note expire.\n\n" +
 			"**Aliases:** when creating a note whose title is commonly abbreviated, set `--aliases \"ACRONYM\"` on `nn new` (or `nn update <id> --aliases-add ACRONYM`) so search converges the acronym and the spelled-out title. One key per short form; a case-folded duplicate across notes silently disables the table.\n",
 	},
 	{
@@ -722,6 +722,26 @@ func resolveNote(state *rootState, query string) (*note.Note, error) {
 // resolveDailyNote finds or creates today's Daily: YYYY-MM-DD note.
 // Created notes are tagged "daily" and expire in 7 days.
 func resolveDailyNote(state *rootState) (*note.Note, error) {
+	// The ordinary read of an existing daily note does not need writer admission.
+	// On a miss, repeat the lookup under the lock before creating anything.
+	if !state.writerHeld {
+		title := "Daily: " + nowFn().Format("2006-01-02")
+		all, err := state.backend.List()
+		if err != nil { return nil, err }
+		for _, candidate := range all {
+			if candidate.Title == title { return state.backend.Read(candidate.ID) }
+		}
+	}
+	var result *note.Note
+	err := state.writeTransaction(false, func() error {
+		var err error
+		result, err = resolveDailyLocked(state)
+		return err
+	})
+	return result, err
+}
+
+func resolveDailyLocked(state *rootState) (*note.Note, error) {
 	today := nowFn().Format("2006-01-02")
 	todayTitle := "Daily: " + today
 

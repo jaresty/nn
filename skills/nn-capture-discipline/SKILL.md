@@ -57,6 +57,10 @@ If the durability question answers yes: write `Capturing: <finding> from <source
 - `nn update <id> --append "..." --no-edit`
 - `nn link <from> <to> --annotation "..." --type <type>`
 
+## Curate while using a note
+
+Searching, opening a note, and reviewing an expiry queue do not establish usefulness. When a note materially informs a decision or action in ordinary work, verify the claim in context. If keeping the whole note, reframe it where needed, promote a useful draft to reviewed, and clear the date with `nn update <id> --clear-expires --since <modified>`. Preserve conditional expiry. This deliberate decision follows the staleness check; do not re-add the date in the same pass. If only a qualified principle is useful, prefer a verified existing durable home. Read the destination, add only what is absent, and verify the result without relying on the source link. Leave the source to expire rather than promoting or duplicating it.
+
 ## nn commands used
 
 ```

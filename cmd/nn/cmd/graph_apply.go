@@ -139,6 +139,11 @@ func newGraphApplyCmd(state *rootState) *cobra.Command {
 				newIDToNote[n.ID] = n
 			}
 			for _, e := range edges {
+				if newIDToNote[e.toID] == nil {
+					if _, err := state.backend.Read(e.toID); err != nil {
+						return fmt.Errorf("graph apply: read existing target %s: %w", e.toID, err)
+					}
+				}
 				if src, ok := newIDToNote[e.fromID]; ok {
 					src.Links = append(src.Links, note.Link{
 						TargetID:   e.toID,

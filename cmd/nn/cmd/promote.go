@@ -36,14 +36,14 @@ func newPromoteCmd(state *rootState) *cobra.Command {
 			}
 
 			if subgraph != "" {
-				return promoteSubgraph(cmd, state, subgraph, status, ifValid)
+				return state.writeTransaction(false, func() error { return promoteSubgraph(cmd, state, subgraph, status, ifValid) })
 			}
 
 			n, err := resolveNote(state, args[0])
 			if err != nil {
 				return fmt.Errorf("promote: %w", err)
 			}
-			if err := state.backend.Promote(n.ID, n.Modified, status); err != nil {
+			if err := state.writeTransaction(false, func() error { return state.backend.Promote(n.ID, n.Modified, status) }); err != nil {
 				return fmt.Errorf("promote: %w", err)
 			}
 			fmt.Fprintf(outWriter(cmd), "promoted %s to %s\n", n.ID, to)

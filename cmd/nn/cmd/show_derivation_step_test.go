@@ -74,18 +74,20 @@ func TestCaptureDisciplineGateBranches(t *testing.T) {
 	}
 }
 
-// Assertion: re-discovery of a draft note triggers promotion instruction in capture-discipline.
+// Discovery alone is not use. Retain promotion only for a materially useful draft.
 func TestCaptureDisciplineRediscoveryPromotion(t *testing.T) {
 	_, execute := setupNotebook(t)
 	out, err := execute("show", "virtual-nn-capture-discipline")
 	if err != nil {
 		t.Fatalf("nn show virtual-nn-capture-discipline: %v", err)
 	}
-	if !strings.Contains(out, "draft note") {
-		t.Errorf("expected re-discovery promotion for 'draft note' in capture-discipline body; got:\n%s", out)
+	for _, clause := range []string{"reviewing the expiry queue is not rescue", "is not a reason to promote a draft", "actually informs a decision or action", "promote a useful draft to reviewed"} {
+		if !strings.Contains(out, clause) {
+			t.Errorf("missing material-use requirement: %q", clause)
+		}
 	}
-	if !strings.Contains(out, "--status reviewed") {
-		t.Errorf("expected '--status reviewed' promotion instruction in capture-discipline body; got:\n%s", out)
+	if strings.Contains(out, "re-discovery is the usefulness signal") {
+		t.Error("discovery alone must not trigger promotion")
 	}
 }
 

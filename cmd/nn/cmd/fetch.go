@@ -19,11 +19,11 @@ import (
 const nnUserAgent = "Mozilla/5.0 (compatible; nn/1.0; +https://github.com/jaresty/nn)"
 
 var (
-	reHTMLTag     = regexp.MustCompile(`<[^>]+>`)
-	reHTMLEntity  = regexp.MustCompile(`&[a-zA-Z]+;|&#[0-9]+;`)
-	reMultiSpace  = regexp.MustCompile(`[ \t]+`)
+	reHTMLTag      = regexp.MustCompile(`<[^>]+>`)
+	reHTMLEntity   = regexp.MustCompile(`&[a-zA-Z]+;|&#[0-9]+;`)
+	reMultiSpace   = regexp.MustCompile(`[ \t]+`)
 	reMultiNewline = regexp.MustCompile(`\n{3,}`)
-	reScriptStyle = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
+	reScriptStyle  = regexp.MustCompile(`(?is)<(script|style)[^>]*>.*?</(script|style)>`)
 )
 
 func newFetchCmd(state *rootState) *cobra.Command {
@@ -117,7 +117,7 @@ func runFetch(rawURL string, capture bool, stdout, stderr io.Writer, state *root
 			Modified: now,
 			Body:     plain,
 		}
-		if writeErr := state.backend.Write(n); writeErr != nil {
+		if writeErr := state.writeTransaction(false, func() error { return state.backend.Write(n) }); writeErr != nil {
 			fmt.Fprintf(stderr, "fetch: --capture: %v\n", writeErr)
 		} else {
 			fmt.Fprintf(stderr, "fetch: captured as %s\n", n.ID)

@@ -526,6 +526,7 @@ interpretation and recommendations.`,
 			return nil
 		},
 	}
+	addReviewRuns(cmd, state)
 	cmd.Flags().StringVar(&format, "format", "", "Output format: json")
 	return cmd
 }

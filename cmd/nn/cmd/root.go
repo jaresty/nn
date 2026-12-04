@@ -17,6 +17,7 @@ import (
 
 // rootState holds resolved runtime state shared by all subcommands.
 type rootState struct {
+	writerHeld  bool // scoped to one command execution, never shared between roots
 	notebookDir string
 	notebook    string // --notebook flag; overrides $NN_NOTEBOOK
 	backend     backend.Backend
@@ -46,7 +47,60 @@ Workflow guidance is embedded in the binary:
 	registerGraphCommands(root, state)
 	registerWorkflowCommands(root, state)
 	registerIntegrationCommands(root, state)
+	wrapNotebookCommands(root, state)
 	return root
+}
+
+// Notebook transactions serialize cooperating CLI writers across config directories.
+// gitlocal's inner lock still protects its own config-scoped queue and Git operations.
+func (s *rootState) writeTransaction(guarded bool, run func() error) error {
+	if s.writerHeld || s.notebookDir == "" {
+		return run()
+	}
+	return withNotebookLock(s.notebookDir, guarded, func() error { s.writerHeld = true; defer func() { s.writerHeld = false }(); return run() })
+}
+
+// Commands that collect interactive input establish the transaction at their write site instead.
+func notebookWriter(c *cobra.Command) bool {
+	flag := func(n string) bool { v, _ := c.Flags().GetBool(n); return v }
+	switch c.CommandPath() {
+	case "nn new":
+		return !flag("from-stdin") && (flag("no-edit") || !isTTYFn())
+	case "nn update":
+		return !flag("stdin") && (flag("no-edit") || !isTTYFn())
+	case "nn delete":
+		return !flag("from-stdin")
+	case "nn graph apply":
+		return flag("commit") && !flag("dry-run")
+	case "nn check":
+		return flag("set-representation")
+	case "nn remind":
+		return !c.Flags().Changed("find")
+	case "nn review apply", "nn review expiry-apply", "nn bulk-new", "nn bulk-update", "nn link", "nn link set-type", "nn unlink", "nn bulk-link", "nn bulk-unlink", "nn update-link", "nn bulk-update-link", "nn restore", "nn todo reopen", "nn todo set", "nn capture", "nn transcript receipt":
+		return true
+	}
+	// A standalone transaction supplied by an embedder is a writer unless it
+	// is the actual nn root. Registered read subcommands never take this path.
+	return c.Parent() == nil && c.Name() != "nn"
+}
+
+func wrapNotebookCommands(c *cobra.Command, s *rootState) {
+	if c.RunE == nil && c.Run != nil {
+		run := c.Run
+		c.Run = nil
+		c.RunE = func(cmd *cobra.Command, args []string) error { run(cmd, args); return nil }
+	}
+	if fn := c.RunE; fn != nil {
+		c.RunE = func(cmd *cobra.Command, args []string) error {
+			if !notebookWriter(cmd) {
+				return fn(cmd, args)
+			}
+			return s.writeTransaction(cmd.CommandPath() == "nn review apply" || cmd.CommandPath() == "nn review expiry-apply", func() error { return fn(cmd, args) })
+		}
+	}
+	for _, child := range c.Commands() {
+		wrapNotebookCommands(child, s)
+	}
 }
 
 func registerNoteCommands(root *cobra.Command, state *rootState, cfgFile string) {

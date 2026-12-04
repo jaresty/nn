@@ -15,24 +15,24 @@ import (
 
 func newNewCmd(state *rootState) *cobra.Command {
 	var (
-		title       string
-		typ         string
-		tags        string
-		aliases     string
-		content     string
+		title          string
+		typ            string
+		tags           string
+		aliases        string
+		content        string
 		appliesWhen    string
 		representation string
-		expiresWhen string
-		expiresStr  string
-		noEdit      bool
-		noSuggest   bool
-		check       bool
-		linkTos     []string
-		linkTypes   []string
-		annotations []string
-		fromStdin   bool
-		fromFile    string
-		quick       bool
+		expiresWhen    string
+		expiresStr     string
+		noEdit         bool
+		noSuggest      bool
+		check          bool
+		linkTos        []string
+		linkTypes      []string
+		annotations    []string
+		fromStdin      bool
+		fromFile       string
+		quick          bool
 	)
 
 	cmd := &cobra.Command{
@@ -116,19 +116,19 @@ func newNewCmd(state *rootState) *cobra.Command {
 				expires = &t
 			}
 			n := &note.Note{
-				ID:          note.GenerateID(),
-				Title:       title,
-				Type:        noteType,
-				Status:      note.StatusDraft,
-				Tags:        parsedTags,
-				Aliases:     parsedAliases,
+				ID:             note.GenerateID(),
+				Title:          title,
+				Type:           noteType,
+				Status:         note.StatusDraft,
+				Tags:           parsedTags,
+				Aliases:        parsedAliases,
 				AppliesWhen:    appliesWhen,
 				Representation: representation,
-				ExpiresWhen: expiresWhen,
-				Expires:     expires,
-				Created:     now,
-				Modified:    now,
-				Body:        content,
+				ExpiresWhen:    expiresWhen,
+				Expires:        expires,
+				Created:        now,
+				Modified:       now,
+				Body:           content,
 			}
 
 			if len(linkTos) != len(linkTypes) || len(linkTos) != len(annotations) {
@@ -151,7 +151,7 @@ func newNewCmd(state *rootState) *cobra.Command {
 
 			warnIfLarge(cmd, n.Body)
 
-			if err := state.backend.Write(n); err != nil {
+			if err := state.writeTransaction(false, func() error { return state.backend.Write(n) }); err != nil {
 				return fmt.Errorf("create note: %w", err)
 			}
 

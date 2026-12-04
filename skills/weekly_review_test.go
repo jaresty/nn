@@ -32,43 +32,73 @@ func TestDebriefWeeklyDelegatesToWeeklyReview(t *testing.T) {
 	}
 }
 
-// Assertion [P2]: the skill names a default per-bucket confirmation mode and an --auto mode.
-func TestWeeklyReviewNamesTwoAutonomyModes(t *testing.T) {
+// Group consent replaces both per-bucket confirmation and implicit auto mode.
+func TestWeeklyReviewRequiresExactGroupConsent(t *testing.T) {
 	body := readSkill(t, "nn-weekly-review")
-	requireAll(t, "Assertion [P2] autonomy modes", body, "--auto", "once per bucket")
+	requireAll(t, "Assertion [P2] autonomy modes", body, "--auto", "one approval of that exact group")
 }
 
-// Assertion [P3]: --auto terminates on an observable count of 0, a no-progress pass, an exhausted budget, or a user stop.
-func TestWeeklyReviewAutoLoopHasFourStops(t *testing.T) {
+// A stopped run resumes from saved evidence, not a refreshed selector.
+func TestWeeklyReviewExplainsStopsAndResume(t *testing.T) {
 	body := readSkill(t, "nn-weekly-review")
 	requireAll(t, "Assertion [P3] loop stops", body,
-		"nn list --expired --count",
-		"no-progress",
-		"budget",
-		"user says stop",
+		"nn review status RUN",
+		"revision conflict",
+		"budget exhaustion",
+		"Stop on request",
 	)
 }
 
-// Assertion [P4]: guards hold in --auto: protocol and permanent notes are never deleted, backlinked notes are inlined first.
-func TestWeeklyReviewGuardsHoldInAuto(t *testing.T) {
+// Neither consent nor automation overrides a protected entry or backlink.
+func TestWeeklyReviewExplainsGuards(t *testing.T) {
 	body := readSkill(t, "nn-weekly-review")
 	requireAll(t, "Assertion [P4] guards", body,
-		"Never auto-delete",
+		"Protected notes", "tasks", "reminder",
 		"protocol",
 		"permanent",
-		"inline the key claim",
+		"does not cascade deletes",
 	)
 }
 
-// Assertion [P5]: every run ends with a receipt of before and after counts, deleted IDs and the residual list.
+// A receipt distinguishes verified commits from conflicts and residual work.
 func TestWeeklyReviewEndsWithReceipt(t *testing.T) {
 	body := readSkill(t, "nn-weekly-review")
 	requireAll(t, "Assertion [P5] receipt", body,
 		"## Receipt",
 		"before and after counts",
-		"deleted IDs",
+		"applied IDs and commit IDs",
 		"residual",
 	)
+}
+
+func TestWeeklyReviewExchangeInstructions(t *testing.T) {
+	requireAll(t, "model workflow", readSkill(t, "nn-weekly-review"), "nn review exchange RUN DELIVERY", "two LF-terminated lines on private stdin", "shell history", "Interactive terminal stdin is refused", "Never classify a prefix", "retried at the end", "not recorded as semantic defer", "Continue across packets", "historical evidence", "defensive constraints", "saved_prefix", "one approval of that exact group")
+}
+
+func TestWeeklyReviewJudgesSafeReuseFromFrozenNote(t *testing.T) {
+	body := readSkill(t, "nn-weekly-review")
+	requireAll(t, "safe reuse", body,
+		"`keep` when the frozen note itself", "`defer` when safe reuse depends on context or a correction found only in your rationale", "name the specific correction",
+		"Historical and uncertain claims can be useful as qualified", "no quota for either decision",
+		"The June 2025 review selected mapping A", "Mapping A is current",
+	)
+	if strings.Contains(body, "defer uncertain cases") {
+		t.Error("uncertainty alone must not require defer")
+	}
+}
+
+func TestWeeklyReviewRequiresContributionBeforeSafeReuse(t *testing.T) {
+	body := readSkill(t, "nn-weekly-review")
+	first := strings.Index(body, "What would be lost")
+	second := strings.Index(body, "`keep` when the frozen note itself")
+	if first < 0 || second <= first {
+		t.Fatal("ask what would be lost before judging safe reuse")
+	}
+	requireAll(t, "ordinary triage", body, "qualified observation", "counterexample", "meaningful relationship", "canonical note or source", "existing link count", "Standalone", "Extract or merge", "Project-only provenance", "Redundant or expired", "no unique content or provenance", "small sample of prior keeps", "do not modify earlier decisions")
+}
+
+func TestWeeklyReviewUsesGuardedApply(t *testing.T) {
+	requireAll(t, "resumable review", readSkill(t, "nn-weekly-review"), "nn review next RUN", "nn review status RUN", "nn review decide RUN ID REVISION ACTION REASON", "nn review approve RUN DIGEST [ID...]", "nn review apply RUN DIGEST", "Do not invoke ordinary delete/update")
 }
 
 // Assertion [P1]: the skill description leads with "Use when", matching the routing convention enforced for every skill.
