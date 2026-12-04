@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/jaresty/nn/internal/note"
 	"os"
 	"path/filepath"
@@ -12,16 +13,79 @@ import (
 )
 
 func TestExchangePrivateInputBoundary(t *testing.T) {
-	const base = "{}\n[]\n"
-	exact := "{}\n[]" + strings.Repeat(" ", exchangeInputLimit-len(base)) + "\n"
+	const base = "[]\n"
+	exact := "[]" + strings.Repeat(" ", exchangeInputLimit-len(base)) + "\n"
 	for _, tc := range []struct {
 		s  string
 		ok bool
 	}{{exact, true}, {exact + " ", false}, {base + "x", false}, {base + "\n", false}, {"{}\n[] garbage\n", false}, {"{}\nnull\n", false}, {"{}\n[]", false}} {
-		_, _, e := readExchangeInput(strings.NewReader(tc.s))
+		_, e := readExchangeInput(strings.NewReader(tc.s))
 		if (e == nil) != tc.ok {
 			t.Fatalf("unexpected input disposition for %d bytes", len(tc.s))
 		}
+	}
+}
+
+func TestReviewExchangeLeavePending(t *testing.T) {
+	dir, call := setupNotebook(t)
+	for _, id := range []string{"a", "b", "c"} {
+		n := newTestNoteForCLI(id, "synthetic", note.TypeConcept)
+		n.Body = "ORDINARY"
+		if id == "a" {
+			n.Body = "BLOCKED-HEAD"
+		}
+		if id == "b" {
+			n.Body = strings.Repeat("BLOCKED-LARGE", 500)
+		}
+		writeNoteFile(t, dir, n)
+	}
+	out, e := call("review", "start", "--bucket", "orphan")
+	var m reviewManifest
+	if e != nil || json.Unmarshal([]byte(out), &m) != nil {
+		t.Fatal("manifest")
+	}
+	request := func(stdin string, args ...string) string {
+		t.Helper()
+		root := NewRootCmdForTest(filepath.Join(nnConfigDir(), "config.toml"))
+		var w bytes.Buffer
+		root.SetOut(&w)
+		root.SetIn(strings.NewReader(stdin))
+		root.SetArgs(append([]string{"review", "exchange", m.Run}, args...))
+		if err := root.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return w.String()
+	}
+	out = request("", "--skip-id", "a", "--skip-id", "b")
+	var f struct {
+		Delivery string
+		Items    []struct{ Candidate reviewCandidate }
+	}
+	if strings.Contains(out, "BLOCKED") || json.Unmarshal([]byte(out), &f) != nil || len(f.Items) != 1 || f.Items[0].Candidate.ID != "c" {
+		t.Fatal("blocked body delivered", out)
+	}
+	d, _ := json.Marshal([]reviewDecision{{"c", f.Items[0].Candidate.Revision, "keep", "marker fixture"}})
+	out = request(string(d)+"\n", f.Delivery)
+	for _, r := range []string{out, request("")} {
+		if !strings.Contains(r, `"state":"pending_skipped"`) || !strings.Contains(r, `"pending":2`) {
+			t.Fatal("false completion", r)
+		}
+	}
+	files, _ := filepath.Glob(filepath.Join(nnConfigDir(), "review-runs", m.Run, "decision-*.json"))
+	if len(files) != 1 {
+		t.Fatal("skip counted as decision")
+	}
+	out = request("", "--retry-skipped", "--skip-id", "a")
+	var ch struct {
+		Delivery string
+		Chunk    struct{ Start, End, Total int }
+	}
+	if json.Unmarshal([]byte(out), &ch) != nil || ch.Chunk.Start != 0 || ch.Chunk.End <= 0 || ch.Chunk.End >= ch.Chunk.Total || strings.Contains(out, "BLOCKED-HEAD") {
+		t.Fatal("chunk retry failed")
+	}
+	out = request("[]\n", ch.Delivery, "--skip-id", "b")
+	if strings.Contains(out, "BLOCKED") || !strings.Contains(out, `"pending":2`) {
+		t.Fatal("skip in-flight chunk failed", out)
 	}
 }
 
@@ -74,11 +138,8 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 		var out string
 		if len(args) >= 2 {
 			root := NewRootCmdForTest(filepath.Join(nnConfigDir(), "config.toml"))
-			ds := "[]"
-			if len(args) > 2 {
-				ds = args[2]
-			}
-			root.SetIn(strings.NewReader(args[1] + "\n" + ds + "\n"))
+			ds := args[1]
+			root.SetIn(strings.NewReader(ds + "\n"))
 			var w bytes.Buffer
 			root.SetOut(&w)
 			root.SetArgs([]string{"review", "exchange", m.Run, args[0]})
@@ -108,17 +169,27 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 		ds = append(ds, reviewDecision{it.Candidate.ID, it.Candidate.Revision, "keep", "synthetic"})
 	}
 	encode := func(v any) string { b, _ := json.Marshal(v); return string(b) }
-	rejectCuts := func(f frame, decisions ...string) {
+	// Simulate a renderer checking its actual visible line, not a CLI receipt.
+	checkDisplay := func(line string) bool {
+		var f struct {
+			Size string `json:"wire_bytes"`
+			End  string `json:"z_end"`
+		}
+		return json.Unmarshal([]byte(line), &f) == nil && f.End == "end" && f.Size == fmt.Sprintf("%04d", len(line)+1)
+	}
+	rejectCuts := func(f frame) {
 		t.Helper()
+		if !checkDisplay(f.Raw) {
+			t.Fatal("renderer rejected intact frame")
+		}
 		mid := len(f.Raw) / 2
-		for _, cut := range []string{f.Raw[1:], f.Raw[:mid] + f.Raw[mid+1:], f.Raw[:len(f.Raw)-1], f.Raw + " ", "{}"} {
-			bad := fetch(append([]string{f.Delivery, cut}, decisions...)...)
-			if bad.Error == "" || bad.Saved != 0 {
-				t.Fatal("clipped display accepted")
+		for _, cut := range []string{f.Raw[1:], f.Raw[:mid] + f.Raw[mid+1:], f.Raw[:len(f.Raw)-1]} {
+			if checkDisplay(cut) {
+				t.Fatal("renderer failed to detect clipping")
 			}
 		}
 	}
-	if bad := fetch(f.Delivery, f.Raw, encode([]reviewDecision{ds[1], ds[0]})); bad.Error == "" || bad.Saved != 0 {
+	if bad := fetch(f.Delivery, encode([]reviewDecision{ds[1], ds[0]})); bad.Error == "" || bad.Saved != 0 {
 		t.Fatal("out-of-order submission accepted")
 	}
 	mh, _ := reviewHash(m)
@@ -146,21 +217,18 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 	if strings.Contains(pos, private) || strings.Contains(pos, f.Raw) || !strings.Contains(pos, `"error"`) {
 		t.Fatal("positional input accepted or disclosed")
 	}
-	rejectCuts(f, encode(ds))
-	if missing := fetch(f.Delivery, encode(ds)); missing.Error == "" || missing.Saved != 0 {
-		t.Fatal("token-only submission")
-	}
+	rejectCuts(f)
 	if files, _ := filepath.Glob(filepath.Join(nnConfigDir(), "review-runs", m.Run, "decision-*.json")); len(files) != 0 {
 		t.Fatal("clipped display wrote decisions")
 	}
 	bad := append([]reviewDecision{}, ds...)
 	bad[1].ID = "b"
-	if fetch(f.Delivery, f.Raw, encode(bad)).Error == "" {
+	if fetch(f.Delivery, encode(bad)).Error == "" {
 		t.Fatal("undelivered accepted")
 	}
 	old := f
 	f = fetch()
-	if stale := fetch(old.Delivery, old.Raw, encode(ds)); stale.Error == "" || stale.Saved != 0 {
+	if stale := fetch(old.Delivery, encode(ds)); stale.Error == "" || stale.Saved != 0 {
 		t.Fatal("superseded frame accepted")
 	}
 	if f.Delivery == old.Delivery || len(f.Items) != 2 {
@@ -170,7 +238,7 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 	if e := os.WriteFile(p, []byte(before[p]+"changed"), 0600); e != nil {
 		t.Fatal(e)
 	}
-	if fetch(f.Delivery, f.Raw, encode(ds)).Error == "" {
+	if fetch(f.Delivery, encode(ds)).Error == "" {
 		t.Fatal("accepted stale revision")
 	}
 	if e := os.WriteFile(p, []byte(before[p]), 0600); e != nil {
@@ -190,7 +258,7 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 	})
 	var interrupted bytes.Buffer
 	injected.SetOut(&interrupted)
-	injected.SetIn(strings.NewReader(f.Raw + "\n" + encode(ds) + "\n"))
+	injected.SetIn(strings.NewReader(encode(ds) + "\n"))
 	if e := injected.RunE(injected, []string{m.Run, f.Delivery}); e != nil {
 		t.Fatal(e)
 	}
@@ -201,8 +269,8 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 	if _, e := exec("--notebook", "test", "review", "packet", m.Run, "--id", "a"); e == nil {
 		t.Fatal("decided ID returned")
 	}
-	next := fetch(f.Delivery, f.Raw, encode(ds))
-	retry := fetch(f.Delivery, f.Raw, encode(ds))
+	next := fetch(f.Delivery, encode(ds))
+	retry := fetch(f.Delivery, encode(ds))
 	if next.Saved != 2 || retry.Error == "" || retry.Saved != 0 {
 		t.Fatal("partial-prefix retry")
 	}
@@ -214,24 +282,24 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 			t.Fatal("chunk continuity")
 		}
 		rejectCuts(next)
-		if mixed := fetch(next.Delivery, f.Raw); mixed.Error == "" || mixed.Saved != 0 {
-			t.Fatal("cross-frame receipt accepted")
+		if stale := fetch(f.Delivery, "[]"); stale.Error == "" {
+			t.Fatal("older delivery accepted")
 		}
 		rebuilt.WriteString(ch.Body)
 		if ch.End == ch.Total {
 			break
 		}
-		if fetch(next.Delivery, next.Raw, encode([]reviewDecision{{"b", ch.Candidate.Revision, "delete", "prefix"}})).Error == "" {
+		if fetch(next.Delivery, encode([]reviewDecision{{"b", ch.Candidate.Revision, "delete", "prefix"}})).Error == "" {
 			t.Fatal("prefix accepted")
 		}
 		f = next
-		next = fetch(next.Delivery, next.Raw)
+		next = fetch(next.Delivery, "[]")
 	}
 	if rebuilt.String() != "\n"+body {
 		t.Fatal("incomplete body")
 	}
-	rejectCuts(next, encode([]reviewDecision{{"b", m.Candidates[1].Revision, "delete", "fixture"}}))
-	if fetch(next.Delivery, next.Raw, encode([]reviewDecision{{"b", m.Candidates[1].Revision, "delete", "fixture"}})).State != "triage_complete" {
+	rejectCuts(next)
+	if fetch(next.Delivery, encode([]reviewDecision{{"b", m.Candidates[1].Revision, "delete", "fixture"}})).State != "triage_complete" {
 		t.Fatal("completion")
 	}
 	for p, want := range before {

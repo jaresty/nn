@@ -58,13 +58,14 @@ type reviewDelivery struct {
 	Complete    []int
 	Chunk, Next int
 	Digest      string
+	Skipped     []int
 }
 
-// The current cursor commits to the exact displayed JSON, excluding its transport LF.
-// Neither bodies nor the unpredictable witness are persisted here.
+// A delivery scopes decisions; it does not attest display or perception.
 type visibleCursor struct {
-	Delivery, FrameHash string
-	Prior               reviewDelivery
+	Delivery string
+	Version  int
+	Prior    reviewDelivery
 }
 
 const exchangeLimit = 2048
@@ -102,33 +103,31 @@ func exchangeBytes(v any) []byte {
 func hexKey(k string, n int) bool                   { _, e := hex.DecodeString(k); return len(k) == n && e == nil }
 func newReviewExchange(s *rootState) *cobra.Command { return reviewExchangeWith(s, reviewPublish) }
 
-// Two LF-terminated lines and EOF: visible frame, then decision array ([] for continuation).
+// One decision array and LF, then EOF ([] for chunk continuation).
 const exchangeInputLimit = 32768
 
-func readExchangeInput(r io.Reader) ([]byte, []reviewDecision, error) {
-	invalid := errors.New("expected bounded private stdin: frame LF, decision array LF, EOF")
+func readExchangeInput(r io.Reader) ([]reviewDecision, error) {
+	invalid := errors.New("expected bounded private stdin: decision array LF, EOF")
 	if f, ok := r.(*os.File); ok && isatty.IsTerminal(f.Fd()) {
-		return nil, nil, errors.New("terminal input refused; redirect private stdin")
+		return nil, errors.New("terminal input refused; redirect private stdin")
 	}
 	b, e := io.ReadAll(io.LimitReader(r, exchangeInputLimit+1))
 	if e != nil || len(b) > exchangeInputLimit || !utf8.Valid(b) {
-		return nil, nil, invalid
+		return nil, invalid
 	}
-	frame, rest, ok := bytes.Cut(b, []byte{'\n'})
-	if !ok || len(frame) == 0 || len(frame) >= exchangeLimit {
-		return nil, nil, invalid
-	}
-	line, tail, ok := bytes.Cut(rest, []byte{'\n'})
+	line, tail, ok := bytes.Cut(b, []byte{'\n'})
 	var ds []reviewDecision
 	if !ok || len(tail) != 0 || json.Unmarshal(line, &ds) != nil || ds == nil {
-		return nil, nil, invalid
+		return nil, invalid
 	}
-	return frame, ds, nil
+	return ds, nil
 }
 
 func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Command {
 	var limit int
-	c := &cobra.Command{Use: "exchange RUN [DELIVERY]", Short: "Fetch a review frame; with DELIVERY read exact frame LF and decisions JSON array LF from private redirected stdin (32768 bytes total)", RunE: func(c *cobra.Command, a []string) error {
+	var skipIDs []string
+	var retrySkipped bool
+	c := &cobra.Command{Use: "exchange RUN [DELIVERY]", Short: "Fetch a frozen packet; with DELIVERY submit only individual decisions as JSON array LF on redirected stdin (32768 bytes total). Submission states review, not proof of visibility.", RunE: func(c *cobra.Command, a []string) error {
 		saved := 0
 		emit := func(v any) error {
 			b := exchangeBytes(v)
@@ -153,13 +152,12 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 		if e != nil || reviewRead(filepath.Join(dir, "manifest.json"), &m) != nil || m.Notebook != root || m.Run != a[0] {
 			return fail("notebook/run mismatch", -1)
 		}
-		var frame []byte
 		var ds []reviewDecision
 		if len(a) == 2 {
 			if !hexKey(a[1], 64) {
 				return fail("invalid delivery", -1)
 			}
-			frame, ds, e = readExchangeInput(c.InOrStdin())
+			ds, e = readExchangeInput(c.InOrStdin())
 			if e != nil {
 				return fail(e.Error(), -1)
 			}
@@ -169,12 +167,43 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 			locked = true
 			mh, _ := reviewHash(m)
 			prior := reviewDelivery{Chunk: -1}
+			var cursor visibleCursor
+			ce := reviewRead(filepath.Join(dir, "visible-cursor.json"), &cursor)
+			if ce != nil && !errors.Is(ce, os.ErrNotExist) {
+				return fail("cannot read run cursor", -1)
+			}
+			if ce == nil && cursor.Prior.Manifest != "" && cursor.Prior.Manifest != mh {
+				return fail("cursor manifest mismatch", -1)
+			}
 			if len(a) > 1 {
-				var cursor visibleCursor
-				if reviewRead(filepath.Join(dir, "visible-cursor.json"), &cursor) != nil || cursor.Delivery != a[1] || cursor.Prior.Manifest != mh || cursor.FrameHash != rawReviewHash(frame) {
+				if ce != nil || cursor.Version != 2 || cursor.Delivery != a[1] || cursor.Prior.Manifest != mh {
 					return fail("missing, altered or superseded visible frame; refetch without arguments", -1)
 				}
 				prior = cursor.Prior
+			}
+			// Resolve exclusions against metadata before any body read or decision write.
+			skipped := map[int]bool{}
+			if !retrySkipped {
+				for _, i := range cursor.Prior.Skipped {
+					if i < 0 || i >= len(m.Candidates) {
+						return fail("invalid skip cursor", -1)
+					}
+					skipped[i] = true
+				}
+			}
+			ids := map[string]int{}
+			for i, x := range m.Candidates {
+				ids[x.ID] = i
+			}
+			for _, id := range skipIDs {
+				i, ok := ids[id]
+				if !ok {
+					return fail("unknown skip ID", -1)
+				}
+				skipped[i] = true
+			}
+			if skipped[prior.Chunk] {
+				prior.Chunk = -1
 			}
 			positions := map[string]int{}
 			for _, i := range prior.Complete {
@@ -186,7 +215,7 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 			decisionPath := func(i int) string { return filepath.Join(dir, fmt.Sprintf("decision-%d.json", i)) }
 			check := func(d reviewDecision) (bool, bool) {
 				i, ok := positions[d.ID]
-				if !ok || validateReviewDecision(d, m.Candidates[i]) != nil {
+				if !ok || skipped[i] || validateReviewDecision(d, m.Candidates[i]) != nil {
 					return false, false
 				}
 				var old reviewDecision
@@ -223,12 +252,18 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 			}
 			next := reviewDelivery{Manifest: mh, Chunk: -1}
 			items := []map[string]any{}
-			var nonce [48]byte
+			for i := range m.Candidates {
+				if skipped[i] {
+					next.Skipped = append(next.Skipped, i)
+				}
+			}
+			skippedPending := 0
+			var nonce [32]byte
 			if _, err := rand.Read(nonce[:]); err != nil {
 				return fail("cannot issue frame", -1)
 			}
 			token := hex.EncodeToString(nonce[:32])
-			reply := map[string]any{"saved_prefix": saved, "items": items, "delivery": token, "z_end_witness": hex.EncodeToString(nonce[32:])} // encoding/json sorts keys; witness follows all content.
+			reply := map[string]any{"saved_prefix": saved, "items": items, "delivery": token, "wire_bytes": "0000", "z_end": "end"} // Fixed width includes the transport LF in the byte count.
 			oversize, blocked := -1, -1
 			var big string
 			for i, x := range m.Candidates {
@@ -239,6 +274,10 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 				}
 				if !errors.Is(e, os.ErrNotExist) {
 					return fail("invalid decision record", i)
+				}
+				if skipped[i] {
+					skippedPending++
+					continue
 				}
 				if prior.Chunk >= 0 && i != prior.Chunk {
 					continue
@@ -287,6 +326,12 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 					if prior.Chunk >= 0 || blocked >= 0 {
 						return fail("frozen candidate unavailable", blocked)
 					}
+					if skippedPending > 0 {
+						if err := replaceVisibleCursor(dir, visibleCursor{Version: 2, Prior: next}); err != nil {
+							return fail("cannot retain pending exclusions", -1)
+						}
+						return emit(map[string]any{"state": "pending_skipped", "pending": skippedPending, "saved_prefix": saved})
+					}
 					if err := replaceVisibleCursor(dir, visibleCursor{}); err != nil {
 						return fail("cannot retire frame", -1)
 					}
@@ -328,11 +373,12 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 					next.Chunk, next.Next, next.Digest = oversize, end, digest
 				}
 			}
+			reply["wire_bytes"] = fmt.Sprintf("%04d", len(exchangeBytes(reply)))
 			wire := exchangeBytes(reply)
 			if len(wire) > exchangeLimit {
 				return fail("response exceeds display limit", -1)
 			}
-			if e := replaceVisibleCursor(dir, visibleCursor{token, rawReviewHash(wire[:len(wire)-1]), next}); e != nil {
+			if e := replaceVisibleCursor(dir, visibleCursor{Delivery: token, Version: 2, Prior: next}); e != nil {
 				return fail("cannot publish visible frame", -1)
 			}
 			_, e := outWriter(c).Write(wire)
@@ -349,6 +395,8 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 		cmd.Root().SilenceUsage = true
 		return errors.New("invalid exchange flag")
 	})
+	c.Flags().StringArrayVar(&skipIDs, "skip-id", nil, "Leave this frozen ID pending and exclude its body from future packets (repeatable)")
+	c.Flags().BoolVar(&retrySkipped, "retry-skipped", false, "Clear saved exclusions and reconsider skipped pending candidates")
 	c.Flags().IntVar(&limit, "max-notes", 8, "Whole notes per packet (1-8)")
 	return c
 }

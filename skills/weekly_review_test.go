@@ -72,7 +72,7 @@ func TestWeeklyReviewEndsWithReceipt(t *testing.T) {
 }
 
 func TestWeeklyReviewExchangeInstructions(t *testing.T) {
-	requireAll(t, "model workflow", readSkill(t, "nn-weekly-review"), "nn review exchange RUN DELIVERY", "two LF-terminated lines on private stdin", "shell history", "Interactive terminal stdin is refused", "Never classify a prefix", "retried at the end", "not recorded as semantic defer", "Continue across packets", "historical evidence", "defensive constraints", "saved_prefix", "one approval of that exact group")
+	requireAll(t, "model workflow", readSkill(t, "nn-weekly-review"), "nn review exchange RUN DELIVERY", "only a single-line JSON array and LF", "not proof of perception", "pending_skipped", "--skip-id ID", "wire_bytes", "shell history", "Interactive terminal stdin is refused", "Never classify a prefix", "retried at the end", "not recorded as semantic defer", "Continue across packets", "historical evidence", "defensive constraints", "saved_prefix", "one approval of that exact group")
 }
 
 func TestWeeklyReviewUsesStdinWithoutAnotherPrompt(t *testing.T) {
