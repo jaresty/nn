@@ -71,6 +71,17 @@ func TestWeeklyReviewEndsWithReceipt(t *testing.T) {
 	)
 }
 
+func TestWeeklyReviewDisclosureScope(t *testing.T) {
+	body := readSkill(t, "nn-weekly-review")
+	requireAll(t, "ordinary reading", body, "authorized reviewer (human or LLM)", "read and display full notes privately", "including security-related material", "do not invent a never-display exclusion, require per-note clearance, or pause the review")
+	requireAll(t, "restricted display", body, "optional tool for an expressly requested display scope", "If the user supersedes a restriction, follow the new instruction for that scope only")
+	requireAll(t, "disclosure and consent", body, "Do not quote secrets or reproduce sensitive procedures in decisions or reports", "Do not forward note content externally without explicit permission", "not approval to apply")
+	requireAll(t, "pending exclusions", body, "Technical skips remain pending", "Never retry a user-excluded ID without explicit permission", "repeat every still-excluded ID in the same call")
+	if strings.Contains(body, "where clearance is limited or unknown") {
+		t.Error("unknown clearance alone must not trigger pinned review")
+	}
+}
+
 func TestWeeklyReviewExchangeInstructions(t *testing.T) {
 	requireAll(t, "model workflow", readSkill(t, "nn-weekly-review"), "nn review exchange RUN DELIVERY", "only a single-line JSON array and LF", "not proof of perception", "pending_skipped", "--skip-id ID", "wire_bytes", "shell history", "Interactive terminal stdin is refused", "Never classify a prefix", "retried at the end", "not recorded as semantic defer", "Continue across packets", "historical evidence", "defensive constraints", "saved_prefix", "one approval of that exact group")
 }
