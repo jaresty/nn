@@ -12,6 +12,112 @@ import (
 	"testing"
 )
 
+func TestExactReviewExchange(t *testing.T) {
+	dir, call := setupNotebook(t)
+	for _, id := range []string{"a", "b"} {
+		n := newTestNoteForCLI(id, "private-title", note.TypeConcept)
+		n.Body = strings.Repeat(id, 4000)
+		writeNoteFile(t, dir, n)
+	}
+	raw, err := call("review", "start", "--bucket", "orphan")
+	var m reviewManifest
+	if err != nil || json.Unmarshal([]byte(raw), &m) != nil || len(m.Candidates) != 2 {
+		t.Fatal("fixture")
+	}
+	a, b := m.Candidates[0], m.Candidates[1]
+	backup := filepath.Join(t.TempDir(), "unavailable.md")
+	if err := os.Rename(filepath.Join(dir, b.File), backup); err != nil {
+		t.Fatal(err)
+	}
+	request := func(allowed, stdin string, args ...string) map[string]any {
+		t.Helper()
+		c := reviewExchangeUsing(&rootState{notebookDir: dir}, reviewPublish, func(root string, x reviewCandidate) (*note.Note, error) {
+			if x.ID != allowed {
+				t.Fatalf("unexpected body read: %s", x.ID)
+			}
+			return readFrozenCandidate(root, x)
+		})
+		var w bytes.Buffer
+		c.SetOut(&w)
+		c.SetIn(strings.NewReader(stdin))
+		c.SetArgs(append([]string{m.Run}, args...))
+		if err := c.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		var r map[string]any
+		if json.Unmarshal(w.Bytes(), &r) != nil {
+			t.Fatal("bad frame")
+		}
+		return r
+	}
+	meta := request("", "", "--next-meta")
+	if len(meta) != 4 || meta["id"] != a.ID || meta["revision"] != a.Revision {
+		t.Fatal(meta)
+	}
+	pin := []string{"--id", a.ID, "--revision", a.Revision}
+	for _, bad := range [][]string{{"--id", a.ID}, {"--id", a.ID, "--revision", b.Revision}, append(append([]string{}, pin...), "--max-notes", "1")} {
+		if request("", "", bad...)["error"] == nil {
+			t.Fatal("accepted invalid pin")
+		}
+	}
+	r := request(a.ID, "", pin...)
+	token := ""
+	for j := 0; ; j++ {
+		ch, ok := r["chunk"].(map[string]any)
+		if !ok || j > 20 {
+			t.Fatal("missing or unbounded chunk")
+		}
+		token = r["delivery"].(string)
+		if ch["end"] == ch["total"] {
+			break
+		}
+		if request("", "[]\n", token)["error"] == nil {
+			t.Fatal("unpinned continuation")
+		}
+		r = request(a.ID, "[]\n", append([]string{token}, pin...)...)
+	}
+	if request("", "[]\n", append([]string{token}, pin...)...)["error"] == nil {
+		t.Fatal("final chunk advanced")
+	}
+	d, _ := json.Marshal([]reviewDecision{{a.ID, a.Revision, "keep", "private-reason"}})
+	stdin := string(d) + "\n"
+	receipt := request(a.ID, stdin, token, "--receipt-only")
+	if receipt["state"] != "continue" || receipt["saved_prefix"] != float64(1) || len(receipt) != 2 {
+		t.Fatal(receipt)
+	}
+	if request("", stdin, token, "--receipt-only")["error"] == nil {
+		t.Fatal("accepted retired delivery")
+	}
+	meta = request("", "", "--next-meta")
+	if len(meta) != 4 || meta["id"] != b.ID {
+		t.Fatal(meta)
+	}
+	if request(b.ID, "", "--id", b.ID, "--revision", b.Revision)["error"] == nil {
+		t.Fatal("missing frozen candidate accepted")
+	}
+	if err := os.Rename(backup, filepath.Join(dir, b.File)); err != nil {
+		t.Fatal(err)
+	}
+	pin = []string{"--id", b.ID, "--revision", b.Revision}
+	r = request(b.ID, "", pin...)
+	for j := 0; ; j++ {
+		ch, ok := r["chunk"].(map[string]any)
+		if !ok || j > 20 {
+			t.Fatal("missing final candidate chunk")
+		}
+		token = r["delivery"].(string)
+		if ch["end"] == ch["total"] {
+			break
+		}
+		r = request(b.ID, "[]\n", append([]string{token}, pin...)...)
+	}
+	d, _ = json.Marshal([]reviewDecision{{b.ID, b.Revision, "keep", "private-reason"}})
+	receipt = request(b.ID, string(d)+"\n", token, "--receipt-only")
+	if receipt["state"] != "triage_complete" || len(receipt) != 2 {
+		t.Fatal(receipt)
+	}
+}
+
 func TestExchangePrivateInputBoundary(t *testing.T) {
 	const base = "[]\n"
 	exact := "[]" + strings.Repeat(" ", exchangeInputLimit-len(base)) + "\n"
@@ -65,7 +171,7 @@ func TestReviewExchangeLeavePending(t *testing.T) {
 		t.Fatal("blocked body delivered", out)
 	}
 	d, _ := json.Marshal([]reviewDecision{{"c", f.Items[0].Candidate.Revision, "keep", "marker fixture"}})
-	out = request(string(d)+"\n", f.Delivery)
+	out = request(string(d)+"\n", f.Delivery, "--receipt-only")
 	for _, r := range []string{out, request("")} {
 		if !strings.Contains(r, `"state":"pending_skipped"`) || !strings.Contains(r, `"pending":2`) {
 			t.Fatal("false completion", r)
@@ -257,6 +363,9 @@ func TestReviewExchangeDisplayAndRetry(t *testing.T) {
 		return reviewPublish(path, v)
 	})
 	var interrupted bytes.Buffer
+	if err := injected.Flags().Set("receipt-only", "true"); err != nil {
+		t.Fatal(err)
+	}
 	injected.SetOut(&interrupted)
 	injected.SetIn(strings.NewReader(encode(ds) + "\n"))
 	if e := injected.RunE(injected, []string{m.Run, f.Delivery}); e != nil {

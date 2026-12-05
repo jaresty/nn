@@ -11,6 +11,14 @@ Use `nn review expiry-preview` for date expiry, without per-note semantic decisi
 
 After one explicit approval of this exact group, run `nn review expiry-approve RUN DIGEST`, then `nn review expiry-apply RUN DIGEST`. Approval alone deletes nothing. No subsets or substitutions: a changed frozen note or changed risk blocks the whole group. Unrelated fresh arrivals belong to a new preview. The receipt classifies protected and applied entries (or group conflicts). On interruption inspect `expiry.intent`, `expiry.receipt` and Git status; retry the **same digest**. Do not use ordinary deletion as a fallback. Run files are private under the nn config directory in `review-runs/RUN/`.
 
+### Sensitive first frame: opt in one frozen candidate at a time
+
+For an existing run where clearance is limited or unknown, do **not** fetch an ordinary packet, including with `--max-notes 1`. Use `nn review exchange RUN --next-meta` to discover only the next eligible ID and frozen revision. Discovery is not clearance. Stop until that exact pair is independently cleared for the intended display; this procedure does not clear any live note.
+
+1. Display only the cleared pair: `nn review exchange RUN --id ID --revision REV`. Verify the complete frame as described below. If chunked, send `[]` plus LF via private redirected stdin to `nn review exchange RUN DELIVERY --id ID --revision REV`, using each latest delivery and repeating the same pin until the final chunk. Never continue a final chunk to find out what comes next.
+2. Submit the validated decision array plus LF via private redirected stdin to `nn review exchange RUN DELIVERY --receipt-only`. Check `saved_prefix` and errors; on partial publication retry the identical receipt request. A successful receipt retires its delivery and contains no successor body.
+3. `continue` means more eligible metadata exists, not permission to display it. Repeat discovery and obtain separate clearance. `pending_skipped` leaves exclusions pending; `triage_complete` ends triage. Stop on mismatches or unexpected responses; do not recover by fetching an unpinned frame. Do not mix these modes with ordinary packet size, skip or retry flags.
+
 ### Ordinary review
 
 `nn review` remains the health report. To work through a cohort, run `nn review start --bucket expired` (repeat `--bucket` for a union; available buckets: expired, stale-draft, orphan, long). Save the notebook, run ID, and initial counts. Do not start a new run merely because a conversation ended. New matches belong to a later run.

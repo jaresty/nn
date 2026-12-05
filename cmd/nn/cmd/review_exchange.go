@@ -54,6 +54,7 @@ func validateReviewDecision(d reviewDecision, x reviewCandidate) error {
 
 // Delivery files contain only manifest positions and continuation coordinates, never bodies or decisions.
 type reviewDelivery struct {
+	Pinned      bool `json:",omitempty"`
 	Manifest    string
 	Complete    []int
 	Chunk, Next int
@@ -124,9 +125,14 @@ func readExchangeInput(r io.Reader) ([]reviewDecision, error) {
 }
 
 func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Command {
+	return reviewExchangeUsing(s, publish, readFrozenCandidate)
+}
+
+func reviewExchangeUsing(s *rootState, publish func(string, any) error, readCandidate func(string, reviewCandidate) (*note.Note, error)) *cobra.Command {
 	var limit int
 	var skipIDs []string
-	var retrySkipped bool
+	var retrySkipped, receipt, discover bool
+	var id, revision string
 	c := &cobra.Command{Use: "exchange RUN [DELIVERY]", Short: "Fetch a frozen packet; with DELIVERY submit only individual decisions as JSON array LF on redirected stdin (32768 bytes total). Submission states review, not proof of visibility.", RunE: func(c *cobra.Command, a []string) error {
 		saved := 0
 		emit := func(v any) error {
@@ -142,6 +148,15 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 		}
 		if len(a) < 1 || len(a) > 2 || !hexKey(a[0], 32) || limit < 1 || limit > 8 {
 			return fail("invalid request", -1)
+		}
+		flags := c.Flags()
+		pin := flags.Changed("id") || flags.Changed("revision")
+		safe := pin || flags.Changed("receipt-only") || flags.Changed("next-meta")
+		if safe && (flags.Changed("max-notes") || flags.Changed("retry-skipped") || flags.Changed("skip-id") ||
+			flags.Changed("receipt-only") && (!receipt || pin || discover || len(a) != 2) ||
+			flags.Changed("next-meta") && (!discover || pin || receipt || len(a) != 1) ||
+			pin && (id == "" || revision == "")) {
+			return fail("incompatible safe exchange options", -1)
 		}
 		dir := filepath.Join(nnConfigDir(), "review-runs", a[0])
 		var m reviewManifest
@@ -162,6 +177,9 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 				return fail(e.Error(), -1)
 			}
 		}
+		if receipt && len(ds) == 0 {
+			return fail("receipt requires submitted decisions", -1)
+		}
 		locked := false
 		err := withNotebookLock(dir, true, func() error {
 			locked = true
@@ -177,7 +195,7 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 			}
 			if len(a) > 1 {
 				if ce != nil || cursor.Version != 2 || cursor.Delivery != a[1] || cursor.Prior.Manifest != mh {
-					return fail("missing, altered or superseded visible frame; refetch without arguments", -1)
+					return fail("missing, altered or superseded visible frame", -1)
 				}
 				prior = cursor.Prior
 			}
@@ -212,6 +230,16 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 				}
 				positions[m.Candidates[i].ID] = i
 			}
+			pinnedIndex := -1
+			if pin {
+				i, ok := ids[id]
+				if !ok || skipped[i] || m.Candidates[i].Revision != revision || len(ds) != 0 || len(a) == 2 && (!prior.Pinned || prior.Chunk != i) {
+					return fail("pin mismatch or invalid continuation", -1)
+				}
+				pinnedIndex = i
+			} else if prior.Pinned && !receipt {
+				return fail("pinned delivery requires exact continuation or receipt", -1)
+			}
 			decisionPath := func(i int) string { return filepath.Join(dir, fmt.Sprintf("decision-%d.json", i)) }
 			check := func(d reviewDecision) (bool, bool) {
 				i, ok := positions[d.ID]
@@ -226,7 +254,7 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 				if !errors.Is(e, os.ErrNotExist) {
 					return false, false
 				}
-				_, e = readFrozenCandidate(root, m.Candidates[i])
+				_, e = readCandidate(root, m.Candidates[i])
 				return e == nil, false
 			}
 			lastPosition := -1 // manifest and packet order coincide; subsets retain delivery order.
@@ -257,6 +285,40 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 					next.Skipped = append(next.Skipped, i)
 				}
 			}
+			if receipt || discover {
+				result := map[string]any{"state": "triage_complete", "saved_prefix": saved}
+				pending := 0
+				for i, x := range m.Candidates {
+					// Use the same completion criterion as ordinary exchange, without opening candidate files.
+					var d reviewDecision
+					err := reviewRead(decisionPath(i), &d)
+					if err == nil && validateReviewDecision(d, x) == nil {
+						continue
+					}
+					if !errors.Is(err, os.ErrNotExist) {
+						return fail("invalid decision record", i)
+					}
+					if skipped[i] {
+						pending++
+						continue
+					}
+					result["state"] = "continue"
+					if discover {
+						result["id"], result["revision"] = x.ID, x.Revision
+					}
+					break
+				}
+				if result["state"] == "triage_complete" && pending > 0 {
+					result["state"], result["pending"] = "pending_skipped", pending
+				}
+				if receipt {
+					if err := replaceVisibleCursor(dir, visibleCursor{Version: 2, Prior: next}); err != nil {
+						return fail("cannot retire frame", -1)
+					}
+				}
+				return emit(result)
+			}
+			next.Pinned = pin
 			skippedPending := 0
 			var nonce [32]byte
 			if _, err := rand.Read(nonce[:]); err != nil {
@@ -266,10 +328,20 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 			reply := map[string]any{"saved_prefix": saved, "items": items, "delivery": token, "wire_bytes": "0000", "z_end": "end"} // Fixed width includes the transport LF in the byte count.
 			oversize, blocked := -1, -1
 			var big string
-			for i, x := range m.Candidates {
+			candidates := m.Candidates
+			if pin {
+				candidates = candidates[pinnedIndex : pinnedIndex+1]
+			}
+			for i, x := range candidates {
+				if pin {
+					i = pinnedIndex
+				}
 				var d reviewDecision
 				e := reviewRead(decisionPath(i), &d)
 				if e == nil && validateReviewDecision(d, x) == nil {
+					if pin {
+						return fail("pinned candidate already decided", i)
+					}
 					continue
 				}
 				if !errors.Is(e, os.ErrNotExist) {
@@ -282,7 +354,7 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 				if prior.Chunk >= 0 && i != prior.Chunk {
 					continue
 				}
-				n, e := readFrozenCandidate(root, x)
+				n, e := readCandidate(root, x)
 				if e != nil || !utf8.ValidString(n.Body) {
 					if blocked < 0 {
 						blocked = i
@@ -395,6 +467,10 @@ func reviewExchangeWith(s *rootState, publish func(string, any) error) *cobra.Co
 		cmd.Root().SilenceUsage = true
 		return errors.New("invalid exchange flag")
 	})
+	c.Flags().BoolVar(&receipt, "receipt-only", false, "Submit decisions without fetching a packet")
+	c.Flags().BoolVar(&discover, "next-meta", false, "Return only the next eligible ID and frozen revision")
+	c.Flags().StringVar(&id, "id", "", "Display only this independently cleared frozen ID (requires --revision)")
+	c.Flags().StringVar(&revision, "revision", "", "Expected frozen revision for --id")
 	c.Flags().StringArrayVar(&skipIDs, "skip-id", nil, "Leave this frozen ID pending and exclude its body from future packets (repeatable)")
 	c.Flags().BoolVar(&retrySkipped, "retry-skipped", false, "Clear saved exclusions and reconsider skipped pending candidates")
 	c.Flags().IntVar(&limit, "max-notes", 8, "Whole notes per packet (1-8)")
